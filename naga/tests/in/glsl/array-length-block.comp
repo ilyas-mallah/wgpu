@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data {
+    uint count;
+    uint values[];
+} data;
+
+layout(std430, set = 0, binding = 1) buffer Fixed {
+    uint items[4];
+} fixed_block;
+
+void main() {
+    data.count = uint(data.values.length());
+    data.values[0] = uint(fixed_block.items.length());
+}

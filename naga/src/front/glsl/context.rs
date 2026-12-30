@@ -1330,8 +1330,21 @@ impl<'a> Context<'a> {
                                 meta,
                             });
                         }
-                        let lowered_array = self.lower_expect_inner(stmt, frontend, object, pos)?.0;
-                        let array_type = self.resolve_type(lowered_array, meta)?;
+                        // `ArrayLength` takes a pointer, and a runtime-sized array can't be loaded.
+                        // In a constant expression only `Rhs` looks up the global constant.
+                        let base_pos = if self.is_const {
+                            ExprPos::Rhs
+                        } else {
+                            ExprPos::AccessBase {
+                                constant_index: true,
+                            }
+                        };
+                        let lowered_array =
+                            self.lower_expect_inner(stmt, frontend, object, base_pos)?.0;
+                        let array_type = match *self.resolve_type(lowered_array, meta)? {
+                            TypeInner::Pointer { base, .. } => &self.module.types[base].inner,
+                            ref ty => ty,
+                        };
 
                         match *array_type {
                             TypeInner::Array {
