@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned, vec};
+use alloc::{borrow::ToOwned, format, vec, vec::Vec};
 
 use pp_rs::token::PreprocessorError;
 
@@ -876,4 +876,60 @@ fn expressions() {
         "#,
         )
         .unwrap();
+}
+
+#[test]
+fn array_dimensions() {
+    // The first size is the outermost array, and the name side is outside the type side.
+    for (declaration, expected) in [
+        ("float a[2][3];", &[2, 3][..]),
+        ("float[2][3] a;", &[2, 3]),
+        ("float[2] a[3];", &[3, 2]),
+        ("float[2][3] a[4][5];", &[4, 5, 2, 3]),
+    ] {
+        let source = format!("#version 450\n{declaration}\nvoid main() {{}}");
+        let module = Frontend::default()
+            .parse(&Options::from(ShaderStage::Vertex), &source)
+            .unwrap();
+
+        let (_, global) = module.global_variables.iter().next().unwrap();
+        let mut ty = global.ty;
+        let mut sizes = Vec::new();
+        while let crate::TypeInner::Array {
+            base,
+            size: crate::ArraySize::Constant(size),
+            ..
+        } = module.types[ty].inner
+        {
+            sizes.push(size.get());
+            ty = base;
+        }
+        assert_eq!(sizes, expected, "{declaration}");
+    }
+}
+
+#[test]
+fn array_too_large() {
+    for (declaration, span) in [
+        ("float x[2][1073741824];", Span::new(19, 35)),
+        ("float[1073741824] x[2];", Span::new(13, 30)),
+        ("float x[1073741824]; float y[2];", Span::new(19, 32)),
+    ] {
+        let source = format!("#version 450\n{declaration}\nvoid main() {{}}");
+        assert_eq!(
+            Frontend::default()
+                .parse(&Options::from(ShaderStage::Vertex), &source)
+                .err()
+                .unwrap(),
+            ParseErrors {
+                errors: vec![Error {
+                    kind: ErrorKind::SemanticError(
+                        "Type exceeds the maximum size of 2147483647 bytes".into()
+                    ),
+                    meta: span,
+                }],
+            },
+            "{declaration}"
+        );
+    }
 }

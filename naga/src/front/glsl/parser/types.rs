@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::num::NonZeroU32;
 
 use crate::{
@@ -10,12 +10,15 @@ use crate::{
         token::{Token, TokenValue},
         Error, ErrorKind, Frontend, Result,
     },
+    proc::LayoutErrorInner,
+    valid::MAX_TYPE_SIZE,
     AddressSpace, ArraySize, Handle, Span, Type, TypeInner,
 };
 
 impl ParsingContext<'_> {
-    /// Parses an optional array_specifier returning whether or not it's present
-    /// and modifying the type handle if it exists
+    /// Parses an optional array_specifier and wraps `ty` in the arrays it names.
+    ///
+    /// The first size is the outermost array: `float a[2][3]` is 2 arrays of 3 floats.
     pub fn parse_array_specifier(
         &mut self,
         frontend: &mut Frontend,
@@ -23,36 +26,27 @@ impl ParsingContext<'_> {
         span: &mut Span,
         ty: &mut Handle<Type>,
     ) -> Result<()> {
-        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {}
-        Ok(())
-    }
+        let mut sizes = Vec::new();
+        while let Some(size) = self.parse_array_size(frontend, ctx, span)? {
+            sizes.push(size);
+        }
 
-    /// Implementation of [`Self::parse_array_specifier`] for a single array_specifier
-    fn parse_array_specifier_single(
-        &mut self,
-        frontend: &mut Frontend,
-        ctx: &mut Context,
-        span: &mut Span,
-        ty: &mut Handle<Type>,
-    ) -> Result<bool> {
-        if self.bump_if(frontend, TokenValue::LeftBracket).is_some() {
-            let size = if let Some(Token { meta, .. }) =
-                self.bump_if(frontend, TokenValue::RightBracket)
-            {
-                span.subsume(meta);
-                ArraySize::Dynamic
-            } else {
-                let (value, constant_span) = self.parse_uint_constant(frontend, ctx)?;
-                let size = NonZeroU32::new(value).ok_or(Error {
-                    kind: ErrorKind::SemanticError("Array size must be greater than zero".into()),
-                    meta: constant_span,
+        for size in sizes.into_iter().rev() {
+            frontend
+                .layouter
+                .update(ctx.module.to_ctx())
+                .map_err(|err| {
+                    let LayoutErrorInner::TooLarge = err.inner else {
+                        unreachable!("unexpected layout error: {err:?}");
+                    };
+                    Error {
+                        kind: ErrorKind::SemanticError(
+                            format!("Type exceeds the maximum size of {MAX_TYPE_SIZE} bytes")
+                                .into(),
+                        ),
+                        meta: ctx.module.types.get_span(err.ty),
+                    }
                 })?;
-                let end_span = self.expect(frontend, TokenValue::RightBracket)?.meta;
-                span.subsume(end_span);
-                ArraySize::Constant(size)
-            };
-
-            frontend.layouter.update(ctx.module.to_ctx()).unwrap();
             let stride = frontend.layouter[*ty].to_stride();
             *ty = ctx.module.types.insert(
                 Type {
@@ -65,11 +59,35 @@ impl ParsingContext<'_> {
                 },
                 *span,
             );
-
-            Ok(true)
-        } else {
-            Ok(false)
         }
+
+        Ok(())
+    }
+
+    /// Parses a single `[size]` or `[]`, if there is one.
+    fn parse_array_size(
+        &mut self,
+        frontend: &mut Frontend,
+        ctx: &mut Context,
+        span: &mut Span,
+    ) -> Result<Option<ArraySize>> {
+        if self.bump_if(frontend, TokenValue::LeftBracket).is_none() {
+            return Ok(None);
+        }
+
+        if let Some(Token { meta, .. }) = self.bump_if(frontend, TokenValue::RightBracket) {
+            span.subsume(meta);
+            return Ok(Some(ArraySize::Dynamic));
+        }
+
+        let (value, constant_span) = self.parse_uint_constant(frontend, ctx)?;
+        let size = NonZeroU32::new(value).ok_or(Error {
+            kind: ErrorKind::SemanticError("Array size must be greater than zero".into()),
+            meta: constant_span,
+        })?;
+        let end_span = self.expect(frontend, TokenValue::RightBracket)?.meta;
+        span.subsume(end_span);
+        Ok(Some(ArraySize::Constant(size)))
     }
 
     pub fn parse_type(
